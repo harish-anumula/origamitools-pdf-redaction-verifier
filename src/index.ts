@@ -1558,7 +1558,8 @@ function extractNormalizedHexStrings(buf: Uint8Array): string[] {
         hex += String.fromCharCode(foldAsciiByte(b));
         j++;
       }
-      if (valid && j < len && buf[j] === 0x3e && hex.length >= 2) {
+      if (valid && j < len && buf[j] === 0x3e && hex.length >= 1) {
+        if (hex.length % 2 === 1) hex += '0';
         out.push(hex);
       }
       i = j < len && buf[j] === 0x3c ? j : j + 1;
@@ -1592,17 +1593,121 @@ function extractUtf16BeBomStringsLower(buf: Uint8Array): string[] {
   return out;
 }
 
-function extractUnescapedLiteralStringBytes(buf: Uint8Array): Uint8Array | null {
+class ByteChunkBuilder {
+  private chunks: Uint8Array[] = [];
+  private cur: Uint8Array;
+  private offset = 0;
+  private total = 0;
+
+  constructor(initialCapacity = 256) {
+    this.cur = new Uint8Array(initialCapacity);
+  }
+
+  get length(): number {
+    return this.total;
+  }
+
+  push(b: number): void {
+    if (this.offset === this.cur.byteLength) {
+      this.chunks.push(this.cur);
+      const nextCap = Math.min(this.cur.byteLength * 2, 1024 * 1024);
+      this.cur = new Uint8Array(nextCap);
+      this.offset = 0;
+    }
+    this.cur[this.offset++] = b;
+    this.total++;
+  }
+
+  pushBytes(src: Uint8Array): void {
+    let srcOff = 0;
+    let rem = src.byteLength;
+    while (rem > 0) {
+      const avail = this.cur.byteLength - this.offset;
+      if (avail === 0) {
+        this.chunks.push(this.cur);
+        const nextCap = Math.min(Math.max(this.cur.byteLength * 2, rem), 1024 * 1024);
+        this.cur = new Uint8Array(nextCap);
+        this.offset = 0;
+        continue;
+      }
+      const copyLen = Math.min(avail, rem);
+      this.cur.set(src.subarray(srcOff, srcOff + copyLen), this.offset);
+      this.offset += copyLen;
+      this.total += copyLen;
+      srcOff += copyLen;
+      rem -= copyLen;
+    }
+  }
+
+  toUint8Array(): Uint8Array {
+    if (this.chunks.length === 0) {
+      return this.cur.subarray(0, this.offset);
+    }
+    const out = new Uint8Array(this.total);
+    let pos = 0;
+    for (const chunk of this.chunks) {
+      out.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    if (this.offset > 0) {
+      out.set(this.cur.subarray(0, this.offset), pos);
+    }
+    return out;
+  }
+}
+
+function extractUnescapedLiteralStringBytes(
+  buf: Uint8Array,
+  excludedSpans?: Array<{ start: number; end: number }>
+): Uint8Array | null {
   const len = buf.byteLength;
-  const out: number[] = [];
+  let spans: Array<{ start: number; end: number }> | null = null;
+  if (excludedSpans && excludedSpans.length > 0) {
+    let sorted = true;
+    for (let i = 1; i < excludedSpans.length; i++) {
+      if (excludedSpans[i].start < excludedSpans[i - 1].start) {
+        sorted = false;
+        break;
+      }
+    }
+    spans = sorted
+      ? excludedSpans
+      : [...excludedSpans].sort((a, b) => a.start - b.start);
+  }
+  const spanCount = spans ? spans.length : 0;
+  let spanIdx = 0;
+
+  const out = new ByteChunkBuilder();
+  let curBuf = new Uint8Array(256);
+  let curLen = 0;
+  const pushCur = (byteVal: number) => {
+    if (curLen === curBuf.byteLength) {
+      const next = new Uint8Array(Math.min(curBuf.byteLength * 2, len));
+      next.set(curBuf);
+      curBuf = next;
+    }
+    curBuf[curLen++] = byteVal;
+  };
+
   let pos = 0;
 
   while (pos < len) {
+    if (spans) {
+      while (spanIdx < spanCount && pos >= spans[spanIdx].end) {
+        spanIdx++;
+      }
+      if (spanIdx < spanCount && pos >= spans[spanIdx].start) {
+        pos = spans[spanIdx].end;
+        continue;
+      }
+    }
+
+    const segEnd = spans && spanIdx < spanCount ? Math.min(len, spans[spanIdx].start) : len;
     const b = buf[pos];
     if (b === 0x25) {
       // Skip PDF comment line outside literal strings
       pos++;
-      while (pos < len && buf[pos] !== 0x0a && buf[pos] !== 0x0d) pos++;
+      while (pos < segEnd && buf[pos] !== 0x0a && buf[pos] !== 0x0d) pos++;
       continue;
     }
     if (b !== 0x28) {
@@ -1612,20 +1717,20 @@ function extractUnescapedLiteralStringBytes(buf: Uint8Array): Uint8Array | null 
 
     let parenDepth = 1;
     let sawEscape = false;
-    const cur: number[] = [];
+    curLen = 0;
     pos++;
 
-    while (pos < len && parenDepth > 0) {
+    while (pos < segEnd && parenDepth > 0) {
       const c = buf[pos];
       if (c === 0x5c) {
         sawEscape = true;
         pos++;
-        if (pos >= len) break;
+        if (pos >= segEnd) break;
         const esc = buf[pos];
         if (esc === 0x0d) {
           // Line continuation \<CR> or \<CR><LF>
           pos++;
-          if (pos < len && buf[pos] === 0x0a) pos++;
+          if (pos < segEnd && buf[pos] === 0x0a) pos++;
           continue;
         }
         if (esc === 0x0a) {
@@ -1637,15 +1742,15 @@ function extractUnescapedLiteralStringBytes(buf: Uint8Array): Uint8Array | null 
           // 1-to-3-digit octal escape \ddd
           let oct = esc - 0x30;
           pos++;
-          if (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x37) {
+          if (pos < segEnd && buf[pos] >= 0x30 && buf[pos] <= 0x37) {
             oct = (oct << 3) | (buf[pos] - 0x30);
             pos++;
           }
-          if (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x37) {
+          if (pos < segEnd && buf[pos] >= 0x30 && buf[pos] <= 0x37) {
             oct = (oct << 3) | (buf[pos] - 0x30);
             pos++;
           }
-          cur.push(oct & 0xff);
+          pushCur(oct & 0xff);
           continue;
         }
         let decodedByte = esc;
@@ -1658,50 +1763,52 @@ function extractUnescapedLiteralStringBytes(buf: Uint8Array): Uint8Array | null 
         else if (esc === 0x29) decodedByte = 0x29; // \)
         else if (esc === 0x5c) decodedByte = 0x5c; // \\
         // Otherwise backslash is ignored per ISO 32000-1 §7.3.4.2
-        cur.push(decodedByte);
+        pushCur(decodedByte);
         pos++;
         continue;
       }
       if (c === 0x28) {
         parenDepth++;
-        cur.push(c);
+        pushCur(c);
         pos++;
         continue;
       }
       if (c === 0x29) {
         parenDepth--;
-        if (parenDepth > 0) cur.push(c);
+        if (parenDepth > 0) pushCur(c);
         pos++;
         continue;
       }
       if (c === 0x0d) {
-        cur.push(0x0a);
+        pushCur(0x0a);
         pos++;
-        if (pos < len && buf[pos] === 0x0a) pos++;
+        if (pos < segEnd && buf[pos] === 0x0a) pos++;
         continue;
       }
-      cur.push(c);
+      pushCur(c);
       pos++;
     }
 
-    if (sawEscape && cur.length > 0) {
+    if (sawEscape && curLen > 0) {
       if (out.length > 0) {
         // Maintain 2-byte alignment for UTF-16BE while separating adjacent strings
         if (out.length % 2 === 1) out.push(0x00);
-        out.push(0x00, 0x0a);
+        out.push(0x00);
+        out.push(0x0a);
       }
-      for (let i = 0; i < cur.length; i++) out.push(cur[i]);
+      out.pushBytes(curBuf.subarray(0, curLen));
     }
   }
 
-  return out.length > 0 ? Uint8Array.from(out) : null;
+  return out.length > 0 ? out.toUint8Array() : null;
 }
 
 function matchForbiddenMatchersInBytes(
   bytes: Uint8Array,
   matchers: CompiledForbiddenMatcher[],
   latin1LowerCached?: string,
-  scanEscapedLiterals = true
+  scanEscapedLiterals = true,
+  excludedSpans?: Array<{ start: number; end: number }>
 ): number[] {
   if (matchers.length === 0 || bytes.byteLength === 0) return [];
 
@@ -1759,24 +1866,22 @@ function matchForbiddenMatchersInBytes(
     }
 
     if (!hit) {
-      for (const hex of m.hexLowerVariants) {
-        if (latin1Lower.includes(hex)) {
-          hit = true;
-          break;
-        }
-      }
-    }
-
-    if (!hit) {
       if (normalizedHexStrings === null) {
         normalizedHexStrings = extractNormalizedHexStrings(bytes);
       }
       for (const hexToken of normalizedHexStrings) {
         for (const hex of m.hexLowerVariants) {
-          if (hexToken.includes(hex)) {
-            hit = true;
-            break;
+          let from = 0;
+          while (from <= hexToken.length - hex.length) {
+            const foundIdx = hexToken.indexOf(hex, from);
+            if (foundIdx === -1) break;
+            if (foundIdx % 2 === 0) {
+              hit = true;
+              break;
+            }
+            from = foundIdx + 1;
           }
+          if (hit) break;
         }
         if (hit) break;
       }
@@ -1798,7 +1903,7 @@ function matchForbiddenMatchersInBytes(
   }
 
   if (scanEscapedLiterals && matchedIndices.length < matchers.length) {
-    const unescaped = extractUnescapedLiteralStringBytes(bytes);
+    const unescaped = extractUnescapedLiteralStringBytes(bytes, excludedSpans);
     if (unescaped) {
       const matchedSet = new Set(matchedIndices);
       const remainingMatchers: CompiledForbiddenMatcher[] = [];
@@ -2534,19 +2639,19 @@ async function scanRawAndDecompressedStreams(
     }
   };
 
-  if (matchers.length > 0) {
-    const asciiLower = ascii.toLowerCase();
-    const rawHits = matchForbiddenMatchersInBytes(pdfBytes, matchers, asciiLower);
-    for (const i of rawHits) {
-      recordLeak(`raw:${i}`, 'raw-pdf', `raw-pdf: matched "${matchers[i].raw}"`);
-    }
-  }
-
   const zlib = await loadOptionalNodeZlib();
   const decoder = new TextDecoder('latin1');
   const blocks = extractRawStreamBlocks(pdfBytes);
   const streamSpans = blocks.map((b) => ({ start: b.dataStart, end: b.dataEnd }));
   let totalDecompressed = 0;
+
+  if (matchers.length > 0) {
+    const asciiLower = ascii.toLowerCase();
+    const rawHits = matchForbiddenMatchersInBytes(pdfBytes, matchers, asciiLower, true, streamSpans);
+    for (const i of rawHits) {
+      recordLeak(`raw:${i}`, 'raw-pdf', `raw-pdf: matched "${matchers[i].raw}"`);
+    }
+  }
 
   if (blocks.length > maxStreams) {
     budgetExceeded = true;
@@ -2559,7 +2664,7 @@ async function scanRawAndDecompressedStreams(
     const block = blocks[idx];
 
     // Unfiltered plain stream with unambiguously resolved dict & boundaries: raw bytes scanned above,
-    // plus structural /ObjStm scan and orphan text-drawing operator scan.
+    // plus structural /ObjStm scan, orphan text-drawing operator scan, and escaped-literal scan for non-image streams.
     if (
       block.dictFound &&
       !block.unresolvableFilter &&
@@ -2570,6 +2675,30 @@ async function scanRawAndDecompressedStreams(
         mergeStructuralMarkers(objStmMarkers, scanStructuralMarkersInSlice(block.slice));
       } else if (hasPdfTextDrawingOperators(block.slice, block.isImageStream)) {
         recordStreamTextOpLeak(idx);
+      }
+      if (matchers.length > 0 && !block.isImageStream) {
+        const remainingMatchers: CompiledForbiddenMatcher[] = [];
+        const remainingMap: number[] = [];
+        for (let i = 0; i < matchers.length; i++) {
+          if (!seenLeakKeys.has(`raw:${i}`)) {
+            remainingMatchers.push(matchers[i]);
+            remainingMap.push(i);
+          }
+        }
+        if (remainingMatchers.length > 0) {
+          const unescaped = extractUnescapedLiteralStringBytes(block.slice);
+          if (unescaped) {
+            const hits = matchForbiddenMatchersInBytes(unescaped, remainingMatchers, undefined, false);
+            for (const localIdx of hits) {
+              const origIdx = remainingMap[localIdx];
+              recordLeak(
+                `stream:${idx}:${origIdx}`,
+                `stream#${idx + 1}`,
+                `stream#${idx + 1}: matched "${matchers[origIdx].raw}"`
+              );
+            }
+          }
+        }
       }
       continue;
     }

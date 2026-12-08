@@ -1444,4 +1444,136 @@ describe('@origamitools/pdf-redaction-verifier', () => {
     expect(euroHexReport.ok).toBe(false);
     expect(euroHexReport.verdict).toBe('leaks-detected');
   });
+
+  it('pads odd-length PDF hex strings per ISO 32000-1 §7.3.4.3 and matches hex tokens only on byte-aligned even offsets (P2-08)', async () => {
+    const enc = new TextEncoder();
+    const cleanStream = () => makeStreamObj('', enc.encode('q Q'));
+
+    // 1. Odd-length single-nibble hex <4> pads to <40> ('@', absent from PDF boilerplate)
+    const singleOddHexPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom <4> >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const singleOddReport = await verifyRedactedPdfBytes(singleOddHexPdf, {
+      forbiddenStrings: ['@'],
+    });
+    expect(singleOddReport.ok).toBe(false);
+    expect(singleOddReport.verdict).toBe('leaks-detected');
+    expect(singleOddReport.rawStreamLeakCount).toBe(1);
+
+    // 2. Odd-length multi-byte hex <61627> pads to <616270> ('abp')
+    const multiOddHexPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom <61627> >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const multiOddReport = await verifyRedactedPdfBytes(multiOddHexPdf, {
+      forbiddenStrings: ['abp'],
+    });
+    expect(multiOddReport.ok).toBe(false);
+    expect(multiOddReport.verdict).toBe('leaks-detected');
+    expect(multiOddReport.rawStreamLeakCount).toBe(1);
+
+    // 3. Odd-nibble straddle <07a780> (bytes 0x07 0xA7 0x80) must NOT false-positive match 'zx' ('7a78'),
+    //    and <06162700> must NOT false-positive match 'abp' ('616270')
+    const straddleHexPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom <07a780> /Custom2 <06162700> >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const straddleReport = await verifyRedactedPdfBytes(straddleHexPdf, {
+      forbiddenStrings: ['zx', 'abp'],
+    });
+    expect(straddleReport.ok).toBe(true);
+    expect(straddleReport.verdict).toBe('verified-zero-text');
+    expect(straddleReport.rawStreamLeakCount).toBe(0);
+
+    // 4. Odd occurrence followed by genuine even-aligned occurrence <07a7807a78> MUST match 'zx'
+    const mixedAlignPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom <07a7807a78> >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const mixedAlignReport = await verifyRedactedPdfBytes(mixedAlignPdf, {
+      forbiddenStrings: ['zx'],
+    });
+    expect(mixedAlignReport.ok).toBe(false);
+    expect(mixedAlignReport.verdict).toBe('leaks-detected');
+    expect(mixedAlignReport.rawStreamLeakCount).toBe(1);
+  });
+
+  it('skips binary stream spans during raw escaped-literal scan while catching escaped literals outside streams and inside decompressed/unfiltered streams (P2-08)', async () => {
+    const enc = new TextEncoder();
+    const cleanStream = () => makeStreamObj('', enc.encode('q Q'));
+
+    // 1. Binary DCTDecode JPEG image stream containing bytes `(\106\117\117)` (octal for "FOO")
+    //    must be skipped by raw escaped-literal scan (no false positive on binary pixel streams)
+    const fakeJpegPayload = enc.encode('\xff\xd8\xff\xe0(\\106\\117\\117)\xff\xd9');
+    const jpegImagePdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>',
+      makeStreamObj('', enc.encode('q 100 0 0 100 0 0 cm /Im0 Do Q')),
+      makeStreamObj(
+        ' /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode',
+        fakeJpegPayload
+      ),
+    ]);
+    const jpegReport = await verifyRedactedPdfBytes(jpegImagePdf, {
+      forbiddenStrings: ['FOO'],
+    });
+    expect(jpegReport.ok).toBe(true);
+    expect(jpegReport.verdict).toBe('verified-zero-text');
+    expect(jpegReport.rawStreamLeakCount).toBe(0);
+
+    // 2. Escaped literal outside streams (`(\106\117\117)` -> "FOO") is still caught
+    const outsideStreamPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom (\\106\\117\\117) >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const outsideReport = await verifyRedactedPdfBytes(outsideStreamPdf, {
+      forbiddenStrings: ['FOO'],
+    });
+    expect(outsideReport.ok).toBe(false);
+    expect(outsideReport.verdict).toBe('leaks-detected');
+    expect(outsideReport.rawStreamLeakCount).toBe(1);
+
+    // 3. Escaped literal inside a compressed FlateDecode stream is still caught after decompression
+    const flateEscaped = new Uint8Array(
+      deflateSync(Buffer.from('<< /Note (\\106\\117\\117) >>\nq Q\n', 'latin1'))
+    );
+    const flateEscapedPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj(' /Filter /FlateDecode', flateEscaped),
+    ]);
+    const flateReport = await verifyRedactedPdfBytes(flateEscapedPdf, {
+      forbiddenStrings: ['FOO'],
+    });
+    expect(flateReport.ok).toBe(false);
+    expect(flateReport.verdict).toBe('leaks-detected');
+    expect(flateReport.rawStreamLeakCount).toBe(1);
+
+    // 4. Escaped literal inside an unfiltered non-image stream is still caught
+    const unfilteredEscapedPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj('', enc.encode('<< /Note (\\106\\117\\117) >>\nq Q\n')),
+    ]);
+    const unfilteredReport = await verifyRedactedPdfBytes(unfilteredEscapedPdf, {
+      forbiddenStrings: ['FOO'],
+    });
+    expect(unfilteredReport.ok).toBe(false);
+    expect(unfilteredReport.verdict).toBe('leaks-detected');
+    expect(unfilteredReport.rawStreamLeakCount).toBe(1);
+  });
 });
