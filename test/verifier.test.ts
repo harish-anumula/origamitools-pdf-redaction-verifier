@@ -913,4 +913,535 @@ describe('@origamitools/pdf-redaction-verifier', () => {
     expect(cleanBufferReport.ok).toBe(true);
     expect(cleanBufferReport.verdict).toBe('verified-zero-text');
   });
+
+  it('fails closed on indirect /Length N 0 R and missing /Length stream dictionaries (F-01 boundary swallowing)', async () => {
+    const enc = new TextEncoder();
+
+    // 1. Indirect /Length 5 0 R on an unfiltered stream containing embedded `endstream` + secret
+    const payload = enc.encode('% fake endstream inside payload\n% HIDDEN_AFTER_FAKE_ENDSTREAM\nq Q\n');
+    const head = enc.encode('<< /Length 5 0 R >>\nstream\n');
+    const tail = enc.encode('\nendstream');
+    const indirectStreamObj = new Uint8Array(head.byteLength + payload.byteLength + tail.byteLength);
+    indirectStreamObj.set(head, 0);
+    indirectStreamObj.set(payload, head.byteLength);
+    indirectStreamObj.set(tail, head.byteLength + payload.byteLength);
+
+    const indirectLenPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      indirectStreamObj,
+      String(payload.byteLength),
+    ]);
+    const indirectReport = await verifyRedactedPdfBytes(indirectLenPdf);
+    expect(indirectReport.ok).toBe(false);
+    expect(indirectReport.skippedStreams).toBeGreaterThanOrEqual(1);
+    expect(indirectReport.verdict).toBe('unverified-skipped-streams');
+
+    // 2. Indirect /Length 5 0 R on a FlateDecode stream MUST also fail closed
+    const deflatedClean = new Uint8Array(deflateSync(Buffer.from('q Q\n', 'utf8')));
+    const flateHead = enc.encode('<< /Filter /FlateDecode /Length 5 0 R >>\nstream\n');
+    const flateIndirectObj = new Uint8Array(
+      flateHead.byteLength + deflatedClean.byteLength + tail.byteLength
+    );
+    flateIndirectObj.set(flateHead, 0);
+    flateIndirectObj.set(deflatedClean, flateHead.byteLength);
+    flateIndirectObj.set(tail, flateHead.byteLength + deflatedClean.byteLength);
+
+    const flateIndirectPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      flateIndirectObj,
+      String(deflatedClean.byteLength),
+    ]);
+    const flateIndirectReport = await verifyRedactedPdfBytes(flateIndirectPdf);
+    expect(flateIndirectReport.ok).toBe(false);
+    expect(flateIndirectReport.skippedStreams).toBeGreaterThanOrEqual(1);
+
+    // 3. Stream dict missing /Length entirely MUST fail closed
+    const missingLenHead = enc.encode('<< >>\nstream\nq Q\nendstream');
+    const missingLenPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      missingLenHead,
+    ]);
+    const missingLenReport = await verifyRedactedPdfBytes(missingLenPdf);
+    expect(missingLenReport.ok).toBe(false);
+    expect(missingLenReport.skippedStreams).toBeGreaterThanOrEqual(1);
+  });
+
+  it('flags /Thumb, /OpenAction, /AA, /URI, /Threads, /PieceInfo, /Encrypt, StructElem /E & /T, and empty-title /Outlines', async () => {
+    const enc = new TextEncoder();
+    const cleanStream = () => makeStreamObj('', enc.encode('q Q'));
+
+    // 1. Page /Thumb thumbnail stream
+    const thumbPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /Thumb 5 0 R >>',
+      cleanStream(),
+      makeStreamObj(
+        ' /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8',
+        Uint8Array.from([0x7f])
+      ),
+    ]);
+    const thumbReport = await verifyRedactedPdfBytes(thumbPdf);
+    expect(thumbReport.ok).toBe(false);
+    expect(thumbReport.verdict).toBe('leaks-detected');
+    expect(thumbReport.findings.some((f) => f.type === 'structural-thumbnail' && f.detail === '/Thumb')).toBe(true);
+
+    // 2. /OpenAction on Catalog
+    const openActionPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /OpenAction [3 0 R /Fit] >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const openActionReport = await verifyRedactedPdfBytes(openActionPdf);
+    expect(openActionReport.ok).toBe(false);
+    expect(openActionReport.verdict).toBe('leaks-detected');
+    expect(
+      openActionReport.findings.some((f) => f.type === 'structural-action' && f.detail === '/OpenAction')
+    ).toBe(true);
+
+    // 3. /AA (Additional Actions) on Page
+    const aaPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /AA << /O 5 0 R >> >>',
+      cleanStream(),
+      '<< /Type /Action /S /Named /N /NextPage >>',
+    ]);
+    const aaReport = await verifyRedactedPdfBytes(aaPdf);
+    expect(aaReport.ok).toBe(false);
+    expect(aaReport.verdict).toBe('leaks-detected');
+    expect(aaReport.findings.some((f) => f.type === 'structural-action' && f.detail === '/AA')).toBe(true);
+
+    // 4. /URI action dictionary
+    const uriPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /URI << /Base (https://secret.example/) >> >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const uriReport = await verifyRedactedPdfBytes(uriPdf);
+    expect(uriReport.ok).toBe(false);
+    expect(uriReport.verdict).toBe('leaks-detected');
+    expect(uriReport.findings.some((f) => f.type === 'structural-action' && f.detail === '/URI')).toBe(true);
+
+    // 5. /Threads on Catalog
+    const threadsPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Threads [5 0 R] >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      '<< /Type /Thread /I << /Title (Article Thread) >> >>',
+    ]);
+    const threadsReport = await verifyRedactedPdfBytes(threadsPdf);
+    expect(threadsReport.ok).toBe(false);
+    expect(threadsReport.verdict).toBe('leaks-detected');
+    expect(
+      threadsReport.findings.some((f) => f.type === 'structural-metadata' && f.detail === '/Threads')
+    ).toBe(true);
+
+    // 6. /PieceInfo on Page
+    const pieceInfoPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R /PieceInfo << /Photoshop << /Private 5 0 R >> >> >>',
+      cleanStream(),
+      '<< /SecretLayer (Unredacted PSD) >>',
+    ]);
+    const pieceInfoReport = await verifyRedactedPdfBytes(pieceInfoPdf);
+    expect(pieceInfoReport.ok).toBe(false);
+    expect(pieceInfoReport.verdict).toBe('leaks-detected');
+    expect(
+      pieceInfoReport.findings.some((f) => f.type === 'structural-metadata' && f.detail === '/PieceInfo')
+    ).toBe(true);
+
+    // 7. /Encrypt dictionary in trailer -> fail closed
+    const encryptPdf = buildPdf(
+      [
+        '<< /Type /Catalog /Pages 2 0 R >>',
+        '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+        cleanStream(),
+        '<< /Filter /Standard /V 1 /R 2 /O (01234567890123456789012345678901) /U (01234567890123456789012345678901) /P -4 >>',
+      ],
+      ' /Encrypt 5 0 R'
+    );
+    const encryptReport = await verifyRedactedPdfBytes(encryptPdf);
+    expect(encryptReport.ok).toBe(false);
+    expect(encryptReport.failedChecks).toContain('encrypted-pdf');
+    expect(
+      encryptReport.findings.some((f) => f.type === 'encrypted-pdf' && f.detail === '/Encrypt')
+    ).toBe(true);
+
+    // 8. StructElem /E (expansion text) and /T (title)
+    const structEPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      '<< /Type /StructTreeRoot /K [6 0 R] >>',
+      '<< /Type /StructElem /S /Span /P 5 0 R /E (Secret Expansion Text) >>',
+    ]);
+    const structEReport = await verifyRedactedPdfBytes(structEPdf);
+    expect(structEReport.ok).toBe(false);
+    expect(structEReport.verdict).toBe('leaks-detected');
+    expect(structEReport.findings.some((f) => f.type === 'struct-elem-text' && f.detail === '/E')).toBe(
+      true
+    );
+
+    const structTPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      '<< /Type /StructTreeRoot /K [6 0 R] >>',
+      '<< /S /H1 /P 5 0 R /T (Secret Section Title) >>',
+    ]);
+    const structTReport = await verifyRedactedPdfBytes(structTPdf);
+    expect(structTReport.ok).toBe(false);
+    expect(structTReport.verdict).toBe('leaks-detected');
+    expect(structTReport.findings.some((f) => f.type === 'struct-elem-text' && f.detail === '/T')).toBe(
+      true
+    );
+
+    // 9. Non-empty /Outlines tree with empty bookmark /Title () carrying a /URI action OR plain /Dest
+    const emptyTitleUriOutlinePdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      '<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>',
+      '<< /Title () /Parent 5 0 R /A << /S /URI /URI (https://leak.example/secret) >> >>',
+    ]);
+    const emptyTitleUriReport = await verifyRedactedPdfBytes(emptyTitleUriOutlinePdf);
+    expect(emptyTitleUriReport.ok).toBe(false);
+    expect(emptyTitleUriReport.verdict).toBe('leaks-detected');
+    expect(emptyTitleUriReport.outlineLeakCount).toBeGreaterThanOrEqual(1);
+    expect(
+      emptyTitleUriReport.findings.some((f) => f.type === 'structural-action' && f.detail === '/URI')
+    ).toBe(true);
+
+    const emptyTitleDestOutlinePdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      '<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>',
+      '<< /Title () /Parent 5 0 R /Dest [3 0 R /Fit] >>',
+    ]);
+    const emptyTitleDestReport = await verifyRedactedPdfBytes(emptyTitleDestOutlinePdf);
+    expect(emptyTitleDestReport.ok).toBe(false);
+    expect(emptyTitleDestReport.verdict).toBe('leaks-detected');
+    expect(emptyTitleDestReport.outlineLeakCount).toBeGreaterThanOrEqual(1);
+
+    // 10. Linearization integers (/E 2500 /T 4800) must NOT falsely trigger StructElem /E or /T
+    const linearizedCleanPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      '<< /Linearized 1 /L 1000 /H [100 50] /O 3 /E 500 /N 1 /T 800 >>',
+    ]);
+    const linearizedReport = await verifyRedactedPdfBytes(linearizedCleanPdf);
+    expect(linearizedReport.ok).toBe(true);
+    expect(linearizedReport.verdict).toBe('verified-zero-text');
+  });
+
+  it('catches unreferenced/orphan stream objects with text-drawing operators (Tj, TJ, quote, dquote) without false-positiving on Flate images', async () => {
+    const enc = new TextEncoder();
+    const cleanStream = () => makeStreamObj('', enc.encode('q Q'));
+
+    // 1. Compressed FlateDecode orphan stream with Tj (not referenced by any page!)
+    const orphanTjCompressed = new Uint8Array(
+      deflateSync(Buffer.from('BT /F1 12 Tf 40 200 Td (Orphan Secret Text) Tj ET\n', 'utf8'))
+    );
+    const orphanTjPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      makeStreamObj(' /Filter /FlateDecode', orphanTjCompressed),
+    ]);
+    const orphanTjReport = await verifyRedactedPdfBytes(orphanTjPdf);
+    expect(orphanTjReport.ok).toBe(false);
+    expect(orphanTjReport.verdict).toBe('leaks-detected');
+    expect(orphanTjReport.extractedTextItemCount).toBe(0);
+    expect(orphanTjReport.rawStreamLeakCount).toBeGreaterThanOrEqual(1);
+    expect(orphanTjReport.findings.some((f) => f.type === 'stream-text-operator')).toBe(true);
+
+    // 2. Unfiltered orphan stream with TJ array
+    const orphanTJPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      makeStreamObj('', enc.encode('BT [(Orphan) -20 (Kerning)] TJ ET\n')),
+    ]);
+    const orphanTJReport = await verifyRedactedPdfBytes(orphanTJPdf);
+    expect(orphanTJReport.ok).toBe(false);
+    expect(orphanTJReport.verdict).toBe('leaks-detected');
+    expect(orphanTJReport.findings.some((f) => f.type === 'stream-text-operator')).toBe(true);
+
+    // 3. Orphan stream with single-quote `'` text operator
+    const orphanSingleQuotePdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      makeStreamObj('', enc.encode("BT /F1 12 Tf (Next line leak) ' ET\n")),
+    ]);
+    const orphanSqReport = await verifyRedactedPdfBytes(orphanSingleQuotePdf);
+    expect(orphanSqReport.ok).toBe(false);
+    expect(orphanSqReport.verdict).toBe('leaks-detected');
+    expect(orphanSqReport.findings.some((f) => f.type === 'stream-text-operator')).toBe(true);
+
+    // 4. Orphan stream with double-quote `"` text operator
+    const orphanDoubleQuotePdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      makeStreamObj('', enc.encode('BT /F1 12 Tf 0 0 (Spaced line leak) " ET\n')),
+    ]);
+    const orphanDqReport = await verifyRedactedPdfBytes(orphanDoubleQuotePdf);
+    expect(orphanDqReport.ok).toBe(false);
+    expect(orphanDqReport.verdict).toBe('leaks-detected');
+    expect(orphanDqReport.findings.some((f) => f.type === 'stream-text-operator')).toBe(true);
+
+    // 5. Genuine FlateDecode /Subtype /Image with arbitrary pixel bytes (including `()' `) MUST pass clean
+    const rawPixels = Uint8Array.from([
+      0x28, 0x41, 0x29, 0x27, 0x20, 0x28, 0x42, 0x29, 0x22, 0x20, 0x00, 0xff,
+    ]);
+    const flatePixels = new Uint8Array(deflateSync(Buffer.from(rawPixels)));
+    const flateImagePdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>',
+      makeStreamObj('', enc.encode('q 100 0 0 100 0 0 cm /Im0 Do Q')),
+      makeStreamObj(
+        ' /Type /XObject /Subtype /Image /Width 4 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode',
+        flatePixels
+      ),
+    ]);
+    const flateImageReport = await verifyRedactedPdfBytes(flateImagePdf);
+    expect(flateImageReport.ok).toBe(true);
+    expect(flateImageReport.verdict).toBe('verified-zero-text');
+  });
+
+  it('catches --forbid encoding evasions: Latin-1 hex strings and escaped PDF literal strings (octal, standard escapes, line continuations)', async () => {
+    const enc = new TextEncoder();
+
+    // 1. Non-ASCII Latin-1/PDFDocEncoding hex string for "Résumé": <52e973756de9> and whitespace-split <52 E9 73 75 6D E9>
+    const latin1HexPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj('', enc.encode('% <52e973756de9>\nq Q\n')),
+    ]);
+    const latin1HexReport = await verifyRedactedPdfBytes(latin1HexPdf, {
+      forbiddenStrings: ['Résumé'],
+    });
+    expect(latin1HexReport.ok).toBe(false);
+    expect(latin1HexReport.verdict).toBe('leaks-detected');
+    expect(latin1HexReport.rawStreamLeakCount).toBe(1);
+
+    const latin1SpacedHexPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj('', enc.encode('% <52 E9 73 75 6D E9>\nq Q\n')),
+    ]);
+    const latin1SpacedReport = await verifyRedactedPdfBytes(latin1SpacedHexPdf, {
+      forbiddenStrings: ['Résumé'],
+    });
+    expect(latin1SpacedReport.ok).toBe(false);
+    expect(latin1SpacedReport.rawStreamLeakCount).toBe(1);
+
+    // 2. Octal escapes in PDF literal string: (\123\123\116-42) -> "SSN-42" and (R\351sum\351) -> "Résumé"
+    const octalEscapedPayload = new Uint8Array(
+      deflateSync(Buffer.from('<< /Note (\\123\\123\\116-42) /Name (R\\351sum\\351) >>\nq Q\n', 'latin1'))
+    );
+    const octalPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj(' /Filter /FlateDecode', octalEscapedPayload),
+    ]);
+    const octalReport = await verifyRedactedPdfBytes(octalPdf, {
+      forbiddenStrings: ['SSN-42', 'Résumé'],
+    });
+    expect(octalReport.ok).toBe(false);
+    expect(octalReport.verdict).toBe('leaks-detected');
+    expect(octalReport.rawStreamLeakCount).toBe(2);
+
+    // 3. Line continuation escapes (\<LF> and \<CR><LF>), standard escapes (\(, \), \\), and ignored backslash (\S\E\C)
+    const lineContPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom (123-\\\n45-\\\r\n6789) /Paren (A\\(B\\)\\\\C) /Slash (\\S\\E\\C\\R\\E\\T) >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj('', enc.encode('q Q')),
+    ]);
+    const lineContReport = await verifyRedactedPdfBytes(lineContPdf, {
+      forbiddenStrings: ['123-45-6789', 'A(B)\\C', 'SECRET'],
+    });
+    expect(lineContReport.ok).toBe(false);
+    expect(lineContReport.verdict).toBe('leaks-detected');
+    expect(lineContReport.rawStreamLeakCount).toBe(3);
+  });
+
+  it('avoids O(N^2) CPU DoS on 20,000 repeated unterminated < or ( bytes, guards recursion depth > 128, and enforces CLI --max-bytes', async () => {
+    const enc = new TextEncoder();
+
+    // 1. 20,000 repeated `< ` bytes -> linear O(N), completes in <50ms
+    const hexFlood = enc.encode('< '.repeat(20_000));
+    const t0 = performance.now();
+    const hexFloodReport = await verifyRedactedPdfBytes(hexFlood, {
+      forbiddenStrings: ['NOT_PRESENT'],
+    });
+    const hexMs = performance.now() - t0;
+    expect(hexFloodReport.ok).toBe(false);
+    expect(hexMs).toBeLessThan(50);
+
+    // 2. 20,000 repeated `(` bytes (and with a trailing `)`) -> linear O(N), completes in <50ms
+    const parenFlood = enc.encode('('.repeat(20_000) + ')');
+    const t1 = performance.now();
+    const parenFloodReport = await verifyRedactedPdfBytes(parenFlood, {
+      forbiddenStrings: ['NOT_PRESENT'],
+    });
+    const parenMs = performance.now() - t1;
+    expect(parenFloodReport.ok).toBe(false);
+    expect(parenMs).toBeLessThan(50);
+
+    // 3. Deeply nested /Outlines tree (140 levels > maxDepth 128) -> fails closed without stack overflow
+    const depthCount = 140;
+    const outlineObjs: Array<string | Uint8Array> = [
+      '<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj('', enc.encode('q Q')),
+      '<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>',
+    ];
+    for (let i = 0; i < depthCount; i++) {
+      const objNum = 6 + i;
+      const parentNum = i === 0 ? 5 : objNum - 1;
+      const childPart =
+        i + 1 < depthCount ? ` /First ${objNum + 1} 0 R /Last ${objNum + 1} 0 R /Count 1` : '';
+      outlineObjs.push(`<< /Title (L${i}) /Parent ${parentNum} 0 R${childPart} >>`);
+    }
+    const deepOutlinePdf = buildPdf(outlineObjs);
+    const deepOutlineReport = await verifyRedactedPdfBytes(deepOutlinePdf);
+    expect(deepOutlineReport.ok).toBe(false);
+    expect(deepOutlineReport.failedChecks).toContain('outline.maxDepth');
+    expect(deepOutlineReport.findings.some((f) => f.type === 'outline-depth-exceeded')).toBe(true);
+
+    // 4. CLI --max-bytes cap rejects oversized files before reading
+    const cliPath = path.join(PKG_ROOT, 'src', 'cli.mjs');
+    const helpOut = execFileSync(process.execPath, [cliPath, '--help'], { encoding: 'utf8' });
+    expect(helpOut).toContain('--max-bytes');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pdf-redact-maxbytes-'));
+    try {
+      const cleanBytes = makeCleanBlankPdf();
+      const sampleFile = path.join(tmpDir, 'sample.pdf');
+      fs.writeFileSync(sampleFile, cleanBytes);
+
+      let exitCode = 0;
+      let stderrOut = '';
+      try {
+        execFileSync(process.execPath, [cliPath, sampleFile, '--max-bytes', '10', '--json'], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      } catch (err: unknown) {
+        const e = err as { status?: number; stderr?: string };
+        exitCode = e.status ?? -1;
+        stderrOut = String(e.stderr || '');
+      }
+      expect(exitCode).toBe(1);
+      expect(stderrOut).toContain('--max-bytes');
+
+      // Raising --max-bytes above file size allows verification to succeed
+      const okJson = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [cliPath, sampleFile, '--max-bytes', String(cleanBytes.byteLength + 1024), '--json'],
+          { encoding: 'utf8' }
+        )
+      );
+      expect(okJson.ok).toBe(true);
+      expect(okJson.verdict).toBe('verified-zero-text');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('flags StructElem /ActualText hidden behind empty /Alt () and detects PDFDocEncoding --forbid strings (Sol P1 #3/#4)', async () => {
+    const enc = new TextEncoder();
+    const cleanStream = () => makeStreamObj('', enc.encode('q Q'));
+
+    // 1. StructElem with empty /Alt () and non-empty /ActualText (HIDDEN_ACTUAL_99)
+    // PDF.js only falls back to /ActualText when /Alt is absent; structural scan must catch /ActualText directly.
+    const actualTextPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /StructTreeRoot 5 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+      '<< /Type /StructTreeRoot /K 6 0 R >>',
+      '<< /Type /StructElem /S /P /P 5 0 R /Alt () /ActualText (HIDDEN_ACTUAL_99) >>',
+    ]);
+    const actualReport = await verifyRedactedPdfBytes(actualTextPdf);
+    expect(actualReport.ok).toBe(false);
+    expect(actualReport.verdict).toBe('leaks-detected');
+    expect(
+      actualReport.findings.some((f) => f.type === 'struct-elem-text' && f.detail === '/ActualText')
+    ).toBe(true);
+
+    // 2. PDFDocEncoding single-byte Euro sign (€ = 0xA0 per ISO 32000-1 Annex D.2)
+    // (a) Raw PDFDocEncoding byte 0xA0 followed by "500" inside a FlateDecode stream
+    const euroBytes = Uint8Array.from([0x25, 0x20, 0xa0, 0x35, 0x30, 0x30, 0x0a, 0x71, 0x20, 0x51]);
+    const euroRawPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      makeStreamObj(' /Filter /FlateDecode', new Uint8Array(deflateSync(Buffer.from(euroBytes)))),
+    ]);
+    const euroRawReport = await verifyRedactedPdfBytes(euroRawPdf, {
+      forbiddenStrings: ['€500'],
+    });
+    expect(euroRawReport.ok).toBe(false);
+    expect(euroRawReport.verdict).toBe('leaks-detected');
+    expect(euroRawReport.rawStreamLeakCount).toBe(1);
+
+    // (b) Octal-escaped PDFDocEncoding literal string (\240500) -> 0xA0 0x35 0x30 0x30
+    const euroOctalPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom (\\240500) >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const euroOctalReport = await verifyRedactedPdfBytes(euroOctalPdf, {
+      forbiddenStrings: ['€500'],
+    });
+    expect(euroOctalReport.ok).toBe(false);
+    expect(euroOctalReport.verdict).toBe('leaks-detected');
+
+    // (c) Hex-encoded PDFDocEncoding string <A0353030>
+    const euroHexPdf = buildPdf([
+      '<< /Type /Catalog /Pages 2 0 R /Custom <A0353030> >>',
+      '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+      '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>',
+      cleanStream(),
+    ]);
+    const euroHexReport = await verifyRedactedPdfBytes(euroHexPdf, {
+      forbiddenStrings: ['€500'],
+    });
+    expect(euroHexReport.ok).toBe(false);
+    expect(euroHexReport.verdict).toBe('leaks-detected');
+  });
 });

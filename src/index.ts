@@ -42,14 +42,48 @@ export interface PdfRedactionVerificationReport {
   verdict: 'verified-zero-text' | 'leaks-detected' | 'unverified-skipped-streams' | 'inconclusive';
 }
 
-function collectOutlineTitles(items: unknown[] | null | undefined, out: string[]): void {
+const MAX_TREE_RECURSION_DEPTH = 128;
+
+interface OutlineCollectionResult {
+  count: number;
+  samples: string[];
+  depthExceeded: boolean;
+}
+
+function collectOutlineTitles(
+  items: unknown[] | null | undefined,
+  result: OutlineCollectionResult,
+  seen: Set<unknown> = new Set(),
+  depth = 0,
+  maxDepth = MAX_TREE_RECURSION_DEPTH
+): void {
   if (!Array.isArray(items)) return;
+  if (depth > maxDepth) {
+    result.depthExceeded = true;
+    return;
+  }
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
-    const rec = item as { title?: unknown; items?: unknown[] };
+    if (seen.has(item)) continue;
+    seen.add(item);
+    const rec = item as {
+      title?: unknown;
+      url?: unknown;
+      unsafeUrl?: unknown;
+      items?: unknown[];
+    };
+    result.count++;
     const title = typeof rec.title === 'string' ? rec.title.trim() : '';
-    if (title) out.push(title);
-    if (Array.isArray(rec.items)) collectOutlineTitles(rec.items, out);
+    const url =
+      typeof rec.url === 'string' && rec.url.trim()
+        ? rec.url.trim()
+        : typeof rec.unsafeUrl === 'string' && rec.unsafeUrl.trim()
+          ? rec.unsafeUrl.trim()
+          : '';
+    result.samples.push(title || url || '(untitled)');
+    if (Array.isArray(rec.items) && rec.items.length > 0) {
+      collectOutlineTitles(rec.items, result, seen, depth + 1, maxDepth);
+    }
   }
 }
 
@@ -76,19 +110,48 @@ function collectStructTreeText(
   node: unknown,
   pageNum: number,
   seen: Set<unknown>,
-  onLeak: (snippet: string) => void
+  onLeak: (snippet: string) => void,
+  onDepthExceeded?: () => void,
+  depth = 0,
+  maxDepth = MAX_TREE_RECURSION_DEPTH
 ): void {
   if (!node || typeof node !== 'object' || seen.has(node)) return;
+  if (depth > maxDepth) {
+    onDepthExceeded?.();
+    return;
+  }
   seen.add(node);
-  const rec = node as { alt?: unknown; actualText?: unknown; children?: unknown[] };
+  const rec = node as {
+    alt?: unknown;
+    actualText?: unknown;
+    expanded?: unknown;
+    e?: unknown;
+    title?: unknown;
+    t?: unknown;
+    children?: unknown[];
+  };
   if (typeof rec.alt === 'string' && rec.alt.trim()) {
     onLeak(`p${pageNum} struct.alt: ${rec.alt.trim()}`);
   }
   if (typeof rec.actualText === 'string' && rec.actualText.trim()) {
     onLeak(`p${pageNum} struct.actualText: ${rec.actualText.trim()}`);
   }
+  if (typeof rec.expanded === 'string' && rec.expanded.trim()) {
+    onLeak(`p${pageNum} struct.expanded: ${rec.expanded.trim()}`);
+  }
+  if (typeof rec.e === 'string' && rec.e.trim()) {
+    onLeak(`p${pageNum} struct.e: ${rec.e.trim()}`);
+  }
+  if (typeof rec.title === 'string' && rec.title.trim()) {
+    onLeak(`p${pageNum} struct.title: ${rec.title.trim()}`);
+  }
+  if (typeof rec.t === 'string' && rec.t.trim()) {
+    onLeak(`p${pageNum} struct.t: ${rec.t.trim()}`);
+  }
   if (Array.isArray(rec.children)) {
-    for (const child of rec.children) collectStructTreeText(child, pageNum, seen, onLeak);
+    for (const child of rec.children) {
+      collectStructTreeText(child, pageNum, seen, onLeak, onDepthExceeded, depth + 1, maxDepth);
+    }
   }
 }
 
@@ -307,9 +370,33 @@ function readRegularToken(buf: Uint8Array, pos: number): { token: string; next: 
   return { token, next: end };
 }
 
-function skipPdfLiteralString(buf: Uint8Array, pos: number): { next: number; ok: boolean } {
+interface PdfScanState {
+  noHexCloseFrom: number;
+  noParenCloseFrom: number;
+  unmatchedParenPositions: Set<number>;
+}
+
+function createPdfScanState(): PdfScanState {
+  return {
+    noHexCloseFrom: Infinity,
+    noParenCloseFrom: Infinity,
+    unmatchedParenPositions: new Set(),
+  };
+}
+
+function skipPdfLiteralString(
+  buf: Uint8Array,
+  pos: number,
+  state?: PdfScanState
+): { next: number; ok: boolean } {
   const len = buf.byteLength;
   if (pos >= len || buf[pos] !== 0x28) return { next: pos, ok: false };
+  if (state && (pos >= state.noParenCloseFrom || state.unmatchedParenPositions.has(pos))) {
+    return { next: len, ok: false };
+  }
+  const startPos = pos;
+  const openStack = state ? [pos] : null;
+  let sawClosingParen = false;
   let parenDepth = 1;
   pos++;
   while (pos < len && parenDepth > 0) {
@@ -322,19 +409,50 @@ function skipPdfLiteralString(buf: Uint8Array, pos: number): { next: number; ok:
       }
       continue;
     }
-    if (b === 0x28) parenDepth++;
-    else if (b === 0x29) parenDepth--;
+    if (b === 0x28) {
+      parenDepth++;
+      if (openStack) openStack.push(pos);
+    } else if (b === 0x29) {
+      sawClosingParen = true;
+      parenDepth--;
+      if (openStack) openStack.pop();
+    }
     pos++;
   }
-  return { next: Math.min(pos, len), ok: parenDepth === 0 };
+  if (parenDepth === 0) {
+    return { next: Math.min(pos, len), ok: true };
+  }
+  if (state) {
+    if (!sawClosingParen) {
+      if (startPos < state.noParenCloseFrom) state.noParenCloseFrom = startPos;
+    } else if (openStack) {
+      for (const openPos of openStack) {
+        state.unmatchedParenPositions.add(openPos);
+      }
+    }
+  }
+  return { next: len, ok: false };
 }
 
-function skipPdfHexString(buf: Uint8Array, pos: number): { next: number; ok: boolean } {
+function skipPdfHexString(
+  buf: Uint8Array,
+  pos: number,
+  state?: PdfScanState
+): { next: number; ok: boolean } {
   const len = buf.byteLength;
   if (pos >= len || buf[pos] !== 0x3c) return { next: pos, ok: false };
+  if (state && pos >= state.noHexCloseFrom) {
+    return { next: len, ok: false };
+  }
+  const startPos = pos;
   pos++;
   while (pos < len && buf[pos] !== 0x3e) pos++;
-  if (pos >= len) return { next: len, ok: false };
+  if (pos >= len) {
+    if (state && startPos < state.noHexCloseFrom) {
+      state.noHexCloseFrom = startPos;
+    }
+    return { next: len, ok: false };
+  }
   return { next: pos + 1, ok: true };
 }
 
@@ -764,7 +882,7 @@ function parseTopLevelStreamDict(dictSlice: Uint8Array): StreamDictMeta {
           if (/^\d+$/.test(lenTok.token)) {
             const refEnd = tryConsumeIndirectRefAfterFirstInt(dictSlice, lenTok.next);
             if (refEnd !== null) {
-              // Valid indirect /Length N G R -> fall back to endstream scan
+              // Indirect /Length N G R cannot be verified safely against embedded endstream -> fail closed
               directLength = null;
               pos = refEnd;
               continue;
@@ -1033,13 +1151,18 @@ function resolveStreamDataBounds(
     dataEnd,
     nextScanPos: endIdx + 9,
     unresolvableBoundary:
-      !dictMeta.dictFound || dictMeta.lengthAmbiguous || directLengthFailed || !hasEol,
+      !dictMeta.dictFound ||
+      dictMeta.lengthAmbiguous ||
+      dictMeta.directLength === null ||
+      directLengthFailed ||
+      !hasEol,
   };
 }
 
 function extractRawStreamBlocks(pdfBytes: Uint8Array): RawStreamBlock[] {
   const blocks: RawStreamBlock[] = [];
   const len = pdfBytes.byteLength;
+  const scanState = createPdfScanState();
   const dictStartStack: number[] = [];
   let arrayDepth = 0;
   let lastTopDict: { start: number; end: number; balanced: boolean } | null = null;
@@ -1108,13 +1231,13 @@ function extractRawStreamBlocks(pdfBytes: Uint8Array): RawStreamBlock[] {
     }
     if (b === 0x28) {
       lastTopDict = null;
-      const str = skipPdfLiteralString(pdfBytes, pos);
+      const str = skipPdfLiteralString(pdfBytes, pos, scanState);
       pos = str.ok ? str.next : pos + 1;
       continue;
     }
     if (b === 0x3c) {
       lastTopDict = null;
-      const hex = skipPdfHexString(pdfBytes, pos);
+      const hex = skipPdfHexString(pdfBytes, pos, scanState);
       pos = hex.ok ? hex.next : pos + 1;
       continue;
     }
@@ -1194,8 +1317,72 @@ interface CompiledForbiddenMatcher {
   latin1Representable: boolean;
   utf8Variants: Uint8Array[];
   latin1Variants: Uint8Array[];
+  pdfDocEncodingVariants: Uint8Array[];
   utf16beVariants: Uint8Array[];
   hexLowerVariants: string[];
+}
+
+// ISO 32000-1 Annex D.2 PDFDocEncoding Unicode -> single-byte mappings outside Latin-1 identity ranges.
+const PDF_DOC_ENCODING_MAP = new Map<number, number>([
+  [0x02d8, 0x18], // BREVE
+  [0x02c7, 0x19], // CARON
+  [0x02c6, 0x1a], // MODIFIER LETTER CIRCUMFLEX ACCENT
+  [0x02d9, 0x1b], // DOT ABOVE
+  [0x02dd, 0x1c], // DOUBLE ACUTE ACCENT
+  [0x02db, 0x1d], // OGONEK
+  [0x02da, 0x1e], // RING ABOVE
+  [0x02dc, 0x1f], // SMALL TILDE
+  [0x2022, 0x80], // BULLET
+  [0x2020, 0x81], // DAGGER
+  [0x2021, 0x82], // DOUBLE DAGGER
+  [0x2026, 0x83], // HORIZONTAL ELLIPSIS
+  [0x2014, 0x84], // EM DASH
+  [0x2013, 0x85], // EN DASH
+  [0x0192, 0x86], // LATIN SMALL LETTER F WITH HOOK
+  [0x2044, 0x87], // FRACTION SLASH
+  [0x2039, 0x88], // SINGLE LEFT-POINTING ANGLE QUOTATION MARK
+  [0x203a, 0x89], // SINGLE RIGHT-POINTING ANGLE QUOTATION MARK
+  [0x2212, 0x8a], // MINUS SIGN
+  [0x2030, 0x8b], // PER MILLE SIGN
+  [0x201e, 0x8c], // DOUBLE LOW-9 QUOTATION MARK
+  [0x201c, 0x8d], // LEFT DOUBLE QUOTATION MARK
+  [0x201d, 0x8e], // RIGHT DOUBLE QUOTATION MARK
+  [0x2018, 0x8f], // LEFT SINGLE QUOTATION MARK
+  [0x2019, 0x90], // RIGHT SINGLE QUOTATION MARK
+  [0x201a, 0x91], // SINGLE LOW-9 QUOTATION MARK
+  [0x2122, 0x92], // TRADE MARK SIGN
+  [0xfb01, 0x93], // LATIN SMALL LIGATURE FI
+  [0xfb02, 0x94], // LATIN SMALL LIGATURE FL
+  [0x0141, 0x95], // LATIN CAPITAL LETTER L WITH STROKE
+  [0x0152, 0x96], // LATIN CAPITAL LIGATURE OE
+  [0x0160, 0x97], // LATIN CAPITAL LETTER S WITH CARON
+  [0x0178, 0x98], // LATIN CAPITAL LETTER Y WITH DIAERESIS
+  [0x017d, 0x99], // LATIN CAPITAL LETTER Z WITH CARON
+  [0x0131, 0x9a], // LATIN SMALL LETTER DOTLESS I
+  [0x0142, 0x9b], // LATIN SMALL LETTER L WITH STROKE
+  [0x0153, 0x9c], // LATIN SMALL LIGATURE OE
+  [0x0161, 0x9d], // LATIN SMALL LETTER S WITH CARON
+  [0x017e, 0x9e], // LATIN SMALL LETTER Z WITH CARON
+  [0x20ac, 0xa0], // EURO SIGN (€)
+]);
+
+function encodePdfDocEncodingOrNull(s: string): Uint8Array | null {
+  const out = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (
+      (c <= 0x17) ||
+      (c >= 0x20 && c <= 0x7e) ||
+      (c >= 0xa1 && c <= 0xff && c !== 0xad)
+    ) {
+      out[i] = c;
+      continue;
+    }
+    const mapped = PDF_DOC_ENCODING_MAP.get(c);
+    if (mapped === undefined) return null;
+    out[i] = mapped;
+  }
+  return out;
 }
 
 function encodeLatin1OrNull(s: string): Uint8Array | null {
@@ -1316,11 +1503,19 @@ function compileForbiddenMatchers(forbiddenStrings: string[] | undefined): Compi
       if (enc) latin1List.push(enc);
     }
     const latin1Variants = dedupeByteArrays(latin1List);
+    const pdfDocList: Uint8Array[] = [];
+    for (const v of textVariants) {
+      const enc = encodePdfDocEncodingOrNull(v);
+      if (enc) pdfDocList.push(enc);
+    }
+    const pdfDocEncodingVariants = dedupeByteArrays(pdfDocList);
     const utf16beVariants = dedupeByteArrays(textVariants.map((v) => encodeUtf16Be(v)));
 
     const hexSet = new Set<string>();
     for (const arr of utf16beVariants) hexSet.add(bytesToHexLower(arr));
     for (const arr of utf8Variants) hexSet.add(bytesToHexLower(arr));
+    for (const arr of latin1Variants) hexSet.add(bytesToHexLower(arr));
+    for (const arr of pdfDocEncodingVariants) hexSet.add(bytesToHexLower(arr));
 
     compiled.push({
       raw,
@@ -1328,6 +1523,7 @@ function compileForbiddenMatchers(forbiddenStrings: string[] | undefined): Compi
       latin1Representable: latin1Variants.length > 0,
       utf8Variants,
       latin1Variants,
+      pdfDocEncodingVariants,
       utf16beVariants,
       hexLowerVariants: [...hexSet],
     });
@@ -1362,10 +1558,10 @@ function extractNormalizedHexStrings(buf: Uint8Array): string[] {
         hex += String.fromCharCode(foldAsciiByte(b));
         j++;
       }
-      if (valid && j < len && buf[j] === 0x3e && hex.length >= 4) {
+      if (valid && j < len && buf[j] === 0x3e && hex.length >= 2) {
         out.push(hex);
       }
-      i = j + 1;
+      i = j < len && buf[j] === 0x3c ? j : j + 1;
       continue;
     }
     i++;
@@ -1396,10 +1592,116 @@ function extractUtf16BeBomStringsLower(buf: Uint8Array): string[] {
   return out;
 }
 
+function extractUnescapedLiteralStringBytes(buf: Uint8Array): Uint8Array | null {
+  const len = buf.byteLength;
+  const out: number[] = [];
+  let pos = 0;
+
+  while (pos < len) {
+    const b = buf[pos];
+    if (b === 0x25) {
+      // Skip PDF comment line outside literal strings
+      pos++;
+      while (pos < len && buf[pos] !== 0x0a && buf[pos] !== 0x0d) pos++;
+      continue;
+    }
+    if (b !== 0x28) {
+      pos++;
+      continue;
+    }
+
+    let parenDepth = 1;
+    let sawEscape = false;
+    const cur: number[] = [];
+    pos++;
+
+    while (pos < len && parenDepth > 0) {
+      const c = buf[pos];
+      if (c === 0x5c) {
+        sawEscape = true;
+        pos++;
+        if (pos >= len) break;
+        const esc = buf[pos];
+        if (esc === 0x0d) {
+          // Line continuation \<CR> or \<CR><LF>
+          pos++;
+          if (pos < len && buf[pos] === 0x0a) pos++;
+          continue;
+        }
+        if (esc === 0x0a) {
+          // Line continuation \<LF>
+          pos++;
+          continue;
+        }
+        if (esc >= 0x30 && esc <= 0x37) {
+          // 1-to-3-digit octal escape \ddd
+          let oct = esc - 0x30;
+          pos++;
+          if (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x37) {
+            oct = (oct << 3) | (buf[pos] - 0x30);
+            pos++;
+          }
+          if (pos < len && buf[pos] >= 0x30 && buf[pos] <= 0x37) {
+            oct = (oct << 3) | (buf[pos] - 0x30);
+            pos++;
+          }
+          cur.push(oct & 0xff);
+          continue;
+        }
+        let decodedByte = esc;
+        if (esc === 0x6e) decodedByte = 0x0a; // \n
+        else if (esc === 0x72) decodedByte = 0x0d; // \r
+        else if (esc === 0x74) decodedByte = 0x09; // \t
+        else if (esc === 0x62) decodedByte = 0x08; // \b
+        else if (esc === 0x66) decodedByte = 0x0c; // \f
+        else if (esc === 0x28) decodedByte = 0x28; // \(
+        else if (esc === 0x29) decodedByte = 0x29; // \)
+        else if (esc === 0x5c) decodedByte = 0x5c; // \\
+        // Otherwise backslash is ignored per ISO 32000-1 §7.3.4.2
+        cur.push(decodedByte);
+        pos++;
+        continue;
+      }
+      if (c === 0x28) {
+        parenDepth++;
+        cur.push(c);
+        pos++;
+        continue;
+      }
+      if (c === 0x29) {
+        parenDepth--;
+        if (parenDepth > 0) cur.push(c);
+        pos++;
+        continue;
+      }
+      if (c === 0x0d) {
+        cur.push(0x0a);
+        pos++;
+        if (pos < len && buf[pos] === 0x0a) pos++;
+        continue;
+      }
+      cur.push(c);
+      pos++;
+    }
+
+    if (sawEscape && cur.length > 0) {
+      if (out.length > 0) {
+        // Maintain 2-byte alignment for UTF-16BE while separating adjacent strings
+        if (out.length % 2 === 1) out.push(0x00);
+        out.push(0x00, 0x0a);
+      }
+      for (let i = 0; i < cur.length; i++) out.push(cur[i]);
+    }
+  }
+
+  return out.length > 0 ? Uint8Array.from(out) : null;
+}
+
 function matchForbiddenMatchersInBytes(
   bytes: Uint8Array,
   matchers: CompiledForbiddenMatcher[],
-  latin1LowerCached?: string
+  latin1LowerCached?: string,
+  scanEscapedLiterals = true
 ): number[] {
   if (matchers.length === 0 || bytes.byteLength === 0) return [];
 
@@ -1431,6 +1733,15 @@ function matchForbiddenMatchersInBytes(
 
     if (!hit && m.latin1Representable) {
       for (const v of m.latin1Variants) {
+        if (indexOfBytesAsciiCaseInsensitive(bytes, v) !== -1) {
+          hit = true;
+          break;
+        }
+      }
+    }
+
+    if (!hit && m.pdfDocEncodingVariants.length > 0) {
+      for (const v of m.pdfDocEncodingVariants) {
         if (indexOfBytesAsciiCaseInsensitive(bytes, v) !== -1) {
           hit = true;
           break;
@@ -1484,6 +1795,25 @@ function matchForbiddenMatchersInBytes(
     }
 
     if (hit) matchedIndices.push(idx);
+  }
+
+  if (scanEscapedLiterals && matchedIndices.length < matchers.length) {
+    const unescaped = extractUnescapedLiteralStringBytes(bytes);
+    if (unescaped) {
+      const matchedSet = new Set(matchedIndices);
+      const remainingMatchers: CompiledForbiddenMatcher[] = [];
+      const remainingMap: number[] = [];
+      for (let idx = 0; idx < matchers.length; idx++) {
+        if (!matchedSet.has(idx)) {
+          remainingMatchers.push(matchers[idx]);
+          remainingMap.push(idx);
+        }
+      }
+      const escapedHits = matchForbiddenMatchersInBytes(unescaped, remainingMatchers, undefined, false);
+      for (const localIdx of escapedHits) {
+        matchedIndices.push(remainingMap[localIdx]);
+      }
+    }
   }
 
   return matchedIndices;
@@ -1691,12 +2021,160 @@ function isNonEmptyAnnotsValueAt(buf: Uint8Array, afterNamePos: number): boolean
   return true;
 }
 
-function scanStructuralMarkersInSlice(buf: Uint8Array): {
+function isNonEmptyPdfContainerOrValueAt(buf: Uint8Array, afterNamePos: number): boolean {
+  const len = buf.byteLength;
+  const valPos = skipPdfWsAndComments(buf, afterNamePos);
+  if (valPos >= len) return false;
+  if (matchesKeywordAt(buf, valPos, 'null')) return false;
+  if (buf[valPos] === 0x5b) {
+    const innerPos = skipPdfWsAndComments(buf, valPos + 1);
+    return innerPos >= len || buf[innerPos] !== 0x5d;
+  }
+  if (buf[valPos] === 0x3c && valPos + 1 < len && buf[valPos + 1] === 0x3c) {
+    const innerPos = skipPdfWsAndComments(buf, valPos + 2);
+    return !(innerPos + 1 < len && buf[innerPos] === 0x3e && buf[innerPos + 1] === 0x3e);
+  }
+  return true;
+}
+
+function isDictOrIndirectRefAt(buf: Uint8Array, afterNamePos: number): boolean {
+  const len = buf.byteLength;
+  const valPos = skipPdfWsAndComments(buf, afterNamePos);
+  if (valPos >= len) return false;
+  if (buf[valPos] === 0x3c && valPos + 1 < len && buf[valPos + 1] === 0x3c) {
+    return true;
+  }
+  const firstTok = readRegularToken(buf, valPos);
+  return Boolean(
+    firstTok &&
+      /^\d+$/.test(firstTok.token) &&
+      tryConsumeIndirectRefAfterFirstInt(buf, firstTok.next) !== null
+  );
+}
+
+function isNonEmptyPdfStringOrIndirectRefAt(
+  buf: Uint8Array,
+  afterNamePos: number,
+  scanState?: PdfScanState
+): boolean {
+  const len = buf.byteLength;
+  const valPos = skipPdfWsAndComments(buf, afterNamePos);
+  if (valPos >= len) return false;
+  const b = buf[valPos];
+  if (b === 0x28) {
+    const s = skipPdfLiteralString(buf, valPos, scanState);
+    return !s.ok || s.next > valPos + 2;
+  }
+  if (b === 0x3c && !(valPos + 1 < len && buf[valPos + 1] === 0x3c)) {
+    const h = skipPdfHexString(buf, valPos, scanState);
+    if (!h.ok) return true;
+    for (let i = valPos + 1; i < h.next - 1; i++) {
+      if (!isPdfWhitespace(buf[i])) return true;
+    }
+    return false;
+  }
+  const firstTok = readRegularToken(buf, valPos);
+  return Boolean(
+    firstTok &&
+      /^\d+$/.test(firstTok.token) &&
+      tryConsumeIndirectRefAfterFirstInt(buf, firstTok.next) !== null
+  );
+}
+
+interface StructuralMarkers {
   attachmentMarkers: string[];
   annotMarkers: string[];
-} {
-  const attachmentMarkers: string[] = [];
-  const annotMarkers: string[] = [];
+  thumbnailMarkers: string[];
+  actionMarkers: string[];
+  metadataMarkers: string[];
+  structTextMarkers: string[];
+  hasEncryptMarker: boolean;
+  sawOutlinesKey: boolean;
+  sawOutlineFirst: boolean;
+}
+
+function createStructuralMarkers(): StructuralMarkers {
+  return {
+    attachmentMarkers: [],
+    annotMarkers: [],
+    thumbnailMarkers: [],
+    actionMarkers: [],
+    metadataMarkers: [],
+    structTextMarkers: [],
+    hasEncryptMarker: false,
+    sawOutlinesKey: false,
+    sawOutlineFirst: false,
+  };
+}
+
+function mergeStructuralMarkers(target: StructuralMarkers, source: StructuralMarkers): void {
+  target.attachmentMarkers.push(...source.attachmentMarkers);
+  target.annotMarkers.push(...source.annotMarkers);
+  target.thumbnailMarkers.push(...source.thumbnailMarkers);
+  target.actionMarkers.push(...source.actionMarkers);
+  target.metadataMarkers.push(...source.metadataMarkers);
+  target.structTextMarkers.push(...source.structTextMarkers);
+  if (source.hasEncryptMarker) target.hasEncryptMarker = true;
+  if (source.sawOutlinesKey) target.sawOutlinesKey = true;
+  if (source.sawOutlineFirst) target.sawOutlineFirst = true;
+}
+
+function inspectStructuralNameToken(
+  buf: Uint8Array,
+  nameTok: { name: string; next: number },
+  out: StructuralMarkers,
+  scanState: PdfScanState
+): void {
+  const len = buf.byteLength;
+  const name = nameTok.name;
+
+  if (
+    name === 'AF' ||
+    name === 'EmbeddedFiles' ||
+    name === 'EmbeddedFile' ||
+    name === 'Filespec'
+  ) {
+    out.attachmentMarkers.push(`/${name}`);
+  } else if (name === 'EF') {
+    if (isDictOrIndirectRefAt(buf, nameTok.next)) {
+      out.attachmentMarkers.push('/EF');
+    }
+  } else if (name === 'Annots' && isNonEmptyAnnotsValueAt(buf, nameTok.next)) {
+    out.annotMarkers.push('/Annots');
+  } else if (name === 'Thumb' && isNonEmptyPdfContainerOrValueAt(buf, nameTok.next)) {
+    out.thumbnailMarkers.push('/Thumb');
+  } else if (
+    (name === 'OpenAction' || name === 'AA') &&
+    isNonEmptyPdfContainerOrValueAt(buf, nameTok.next)
+  ) {
+    out.actionMarkers.push(`/${name}`);
+  } else if (name === 'URI') {
+    const valPos = skipPdfWsAndComments(buf, nameTok.next);
+    if (valPos >= len || !matchesKeywordAt(buf, valPos, 'null')) {
+      out.actionMarkers.push('/URI');
+    }
+  } else if (
+    (name === 'Threads' || name === 'PieceInfo') &&
+    isNonEmptyPdfContainerOrValueAt(buf, nameTok.next)
+  ) {
+    out.metadataMarkers.push(`/${name}`);
+  } else if (name === 'Encrypt' && isNonEmptyPdfContainerOrValueAt(buf, nameTok.next)) {
+    out.hasEncryptMarker = true;
+  } else if (
+    (name === 'E' || name === 'T' || name === 'ActualText' || name === 'Alt') &&
+    isNonEmptyPdfStringOrIndirectRefAt(buf, nameTok.next, scanState)
+  ) {
+    out.structTextMarkers.push(`/${name}`);
+  } else if (name === 'Outlines' && isNonEmptyPdfContainerOrValueAt(buf, nameTok.next)) {
+    out.sawOutlinesKey = true;
+  } else if (name === 'First' && isDictOrIndirectRefAt(buf, nameTok.next)) {
+    out.sawOutlineFirst = true;
+  }
+}
+
+function scanStructuralMarkersInSlice(buf: Uint8Array): StructuralMarkers {
+  const markers = createStructuralMarkers();
+  const scanState = createPdfScanState();
   const len = buf.byteLength;
   let pos = 0;
 
@@ -1705,7 +2183,7 @@ function scanStructuralMarkersInSlice(buf: Uint8Array): {
     if (pos >= len) break;
     const b = buf[pos];
     if (b === 0x28) {
-      const s = skipPdfLiteralString(buf, pos);
+      const s = skipPdfLiteralString(buf, pos, scanState);
       pos = s.ok ? s.next : pos + 1;
       continue;
     }
@@ -1713,7 +2191,7 @@ function scanStructuralMarkersInSlice(buf: Uint8Array): {
       if (pos + 1 < len && buf[pos + 1] === 0x3c) {
         pos += 2;
       } else {
-        const h = skipPdfHexString(buf, pos);
+        const h = skipPdfHexString(buf, pos, scanState);
         pos = h.ok ? h.next : pos + 1;
       }
       continue;
@@ -1721,30 +2199,7 @@ function scanStructuralMarkersInSlice(buf: Uint8Array): {
     if (b === 0x2f) {
       const nameTok = readPdfNameToken(buf, pos);
       if (nameTok) {
-        if (
-          nameTok.name === 'AF' ||
-          nameTok.name === 'EmbeddedFiles' ||
-          nameTok.name === 'EmbeddedFile' ||
-          nameTok.name === 'Filespec'
-        ) {
-          attachmentMarkers.push(`/${nameTok.name}`);
-        } else if (nameTok.name === 'EF') {
-          const valPos = skipPdfWsAndComments(buf, nameTok.next);
-          if (valPos + 1 < len && buf[valPos] === 0x3c && buf[valPos + 1] === 0x3c) {
-            attachmentMarkers.push('/EF');
-          } else {
-            const firstTok = readRegularToken(buf, valPos);
-            if (
-              firstTok &&
-              /^\d+$/.test(firstTok.token) &&
-              tryConsumeIndirectRefAfterFirstInt(buf, firstTok.next) !== null
-            ) {
-              attachmentMarkers.push('/EF');
-            }
-          }
-        } else if (nameTok.name === 'Annots' && isNonEmptyAnnotsValueAt(buf, nameTok.next)) {
-          annotMarkers.push('/Annots');
-        }
+        inspectStructuralNameToken(buf, nameTok, markers, scanState);
         pos = nameTok.next;
       } else {
         pos++;
@@ -1754,14 +2209,142 @@ function scanStructuralMarkersInSlice(buf: Uint8Array): {
     pos++;
   }
 
-  return { attachmentMarkers, annotMarkers };
+  return markers;
+}
+
+const PDF_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
+function hasPdfTextDrawingOperators(buf: Uint8Array, requireTextObject = false): boolean {
+  const len = buf.byteLength;
+  if (len < 3) return false;
+  const scanState = createPdfScanState();
+  const arrayHadStringStack: boolean[] = [];
+  let inTextObject = false;
+  type TokKind = 'none' | 'string' | 'array-with-string' | 'number' | 'other';
+  const hist: [TokKind, TokKind, TokKind] = ['none', 'none', 'none'];
+  const pushKind = (kind: TokKind) => {
+    hist[2] = hist[1];
+    hist[1] = hist[0];
+    hist[0] = kind;
+  };
+
+  let pos = 0;
+  while (pos < len) {
+    pos = skipPdfWsAndComments(buf, pos);
+    if (pos >= len) break;
+    const b = buf[pos];
+
+    if (b === 0x28) {
+      const s = skipPdfLiteralString(buf, pos, scanState);
+      if (s.ok) {
+        if (arrayHadStringStack.length > 0) {
+          arrayHadStringStack[arrayHadStringStack.length - 1] = true;
+        } else {
+          pushKind('string');
+        }
+        pos = s.next;
+      } else {
+        if (arrayHadStringStack.length === 0) pushKind('other');
+        pos++;
+      }
+      continue;
+    }
+
+    if (b === 0x3c) {
+      if (pos + 1 < len && buf[pos + 1] === 0x3c) {
+        if (arrayHadStringStack.length === 0) pushKind('other');
+        pos += 2;
+      } else {
+        const h = skipPdfHexString(buf, pos, scanState);
+        if (h.ok) {
+          if (arrayHadStringStack.length > 0) {
+            arrayHadStringStack[arrayHadStringStack.length - 1] = true;
+          } else {
+            pushKind('string');
+          }
+          pos = h.next;
+        } else {
+          if (arrayHadStringStack.length === 0) pushKind('other');
+          pos++;
+        }
+      }
+      continue;
+    }
+
+    if (b === 0x5b) {
+      arrayHadStringStack.push(false);
+      pos++;
+      continue;
+    }
+
+    if (b === 0x5d) {
+      if (arrayHadStringStack.length > 0) {
+        const hadStr = arrayHadStringStack.pop()!;
+        if (arrayHadStringStack.length === 0) {
+          pushKind(hadStr ? 'array-with-string' : 'other');
+        } else if (hadStr) {
+          arrayHadStringStack[arrayHadStringStack.length - 1] = true;
+        }
+      } else {
+        pushKind('other');
+      }
+      pos++;
+      continue;
+    }
+
+    if (b === 0x2f) {
+      const nameTok = readPdfNameToken(buf, pos);
+      if (arrayHadStringStack.length === 0) pushKind('other');
+      pos = nameTok ? nameTok.next : pos + 1;
+      continue;
+    }
+
+    if (isPdfDelimiter(b)) {
+      if (arrayHadStringStack.length === 0) pushKind('other');
+      pos++;
+      continue;
+    }
+
+    const tok = readRegularToken(buf, pos);
+    if (!tok) {
+      if (arrayHadStringStack.length === 0) pushKind('other');
+      pos++;
+      continue;
+    }
+
+    if (arrayHadStringStack.length === 0) {
+      const t = tok.token;
+      if (t === 'BT') {
+        inTextObject = true;
+        pushKind('other');
+      } else if (t === 'ET') {
+        inTextObject = false;
+        pushKind('other');
+      } else if (!requireTextObject || inTextObject) {
+        if (t === 'Tj' && hist[0] === 'string') return true;
+        if (t === 'TJ' && hist[0] === 'array-with-string') return true;
+        if (t === "'" && hist[0] === 'string') return true;
+        if (t === '"' && hist[0] === 'string') {
+          if (!requireTextObject || (hist[1] === 'number' && hist[2] === 'number')) {
+            return true;
+          }
+        }
+        pushKind(PDF_NUMBER_RE.test(t) ? 'number' : 'other');
+      } else {
+        pushKind(PDF_NUMBER_RE.test(t) ? 'number' : 'other');
+      }
+    }
+
+    pos = tok.next;
+  }
+
+  return false;
 }
 
 interface StructureAndRevisionAudit {
   revisionCount: number;
   chainValid: boolean;
-  structuralAttachmentMarkers: string[];
-  structuralAnnotMarkers: string[];
+  markers: StructuralMarkers;
 }
 
 function scanPdfStructureAndRevisions(
@@ -1769,8 +2352,8 @@ function scanPdfStructureAndRevisions(
   streamSpans: Array<{ start: number; end: number }>
 ): StructureAndRevisionAudit {
   const len = pdfBytes.byteLength;
-  const structuralAttachmentMarkers: string[] = [];
-  const structuralAnnotMarkers: string[] = [];
+  const markers = createStructuralMarkers();
+  const scanState = createPdfScanState();
   const startxrefs: Array<{ xrefOffset: number; afterOffsetPos: number }> = [];
   let topLevelEofCount = 0;
   let spanIdx = 0;
@@ -1799,7 +2382,7 @@ function scanPdfStructureAndRevisions(
       continue;
     }
     if (b === 0x28) {
-      const s = skipPdfLiteralString(pdfBytes, pos);
+      const s = skipPdfLiteralString(pdfBytes, pos, scanState);
       pos = s.ok ? s.next : pos + 1;
       continue;
     }
@@ -1807,7 +2390,7 @@ function scanPdfStructureAndRevisions(
       if (pos + 1 < len && pdfBytes[pos + 1] === 0x3c) {
         pos += 2;
       } else {
-        const h = skipPdfHexString(pdfBytes, pos);
+        const h = skipPdfHexString(pdfBytes, pos, scanState);
         pos = h.ok ? h.next : pos + 1;
       }
       continue;
@@ -1815,30 +2398,7 @@ function scanPdfStructureAndRevisions(
     if (b === 0x2f) {
       const nameTok = readPdfNameToken(pdfBytes, pos);
       if (nameTok) {
-        if (
-          nameTok.name === 'AF' ||
-          nameTok.name === 'EmbeddedFiles' ||
-          nameTok.name === 'EmbeddedFile' ||
-          nameTok.name === 'Filespec'
-        ) {
-          structuralAttachmentMarkers.push(`/${nameTok.name}`);
-        } else if (nameTok.name === 'EF') {
-          const valPos = skipPdfWsAndComments(pdfBytes, nameTok.next);
-          if (valPos + 1 < len && pdfBytes[valPos] === 0x3c && pdfBytes[valPos + 1] === 0x3c) {
-            structuralAttachmentMarkers.push('/EF');
-          } else {
-            const firstTok = readRegularToken(pdfBytes, valPos);
-            if (
-              firstTok &&
-              /^\d+$/.test(firstTok.token) &&
-              tryConsumeIndirectRefAfterFirstInt(pdfBytes, firstTok.next) !== null
-            ) {
-              structuralAttachmentMarkers.push('/EF');
-            }
-          }
-        } else if (nameTok.name === 'Annots' && isNonEmptyAnnotsValueAt(pdfBytes, nameTok.next)) {
-          structuralAnnotMarkers.push('/Annots');
-        }
+        inspectStructuralNameToken(pdfBytes, nameTok, markers, scanState);
         pos = nameTok.next;
       } else {
         pos++;
@@ -1874,8 +2434,7 @@ function scanPdfStructureAndRevisions(
     return {
       revisionCount: 0,
       chainValid: false,
-      structuralAttachmentMarkers,
-      structuralAnnotMarkers,
+      markers,
     };
   }
 
@@ -1907,8 +2466,7 @@ function scanPdfStructureAndRevisions(
   return {
     revisionCount,
     chainValid,
-    structuralAttachmentMarkers,
-    structuralAnnotMarkers,
+    markers,
   };
 }
 
@@ -1925,8 +2483,7 @@ async function scanRawAndDecompressedStreams(
   rawStreamFindings: PdfRedactionFinding[];
   rawStreamSnippets: string[];
   streamSpans: Array<{ start: number; end: number }>;
-  objStmAttachmentMarkers: string[];
-  objStmAnnotMarkers: string[];
+  objStmMarkers: StructuralMarkers;
 }> {
   const matchers = compileForbiddenMatchers(options.forbiddenStrings);
   const maxStreamBytes = options.maxStreamDecompressBytes ?? DEFAULT_MAX_STREAM_BYTES;
@@ -1941,8 +2498,7 @@ async function scanRawAndDecompressedStreams(
   let rawStreamLeakCount = 0;
   const rawStreamFindings: PdfRedactionFinding[] = [];
   const rawStreamSnippets: string[] = [];
-  const objStmAttachmentMarkers: string[] = [];
-  const objStmAnnotMarkers: string[] = [];
+  const objStmMarkers = createStructuralMarkers();
   const seenLeakKeys = new Set<string>();
 
   if (hasXmpInStreams) {
@@ -1956,6 +2512,17 @@ async function scanRawAndDecompressedStreams(
     rawStreamFindings.push({ type: 'forbidden-string-match', detail });
     if (includeSamples && rawStreamSnippets.length < 10) {
       rawStreamSnippets.push(sampleSnippet.slice(0, 80));
+    }
+  };
+
+  const recordStreamTextOpLeak = (idx: number) => {
+    const key = `textop:${idx}`;
+    if (seenLeakKeys.has(key)) return;
+    seenLeakKeys.add(key);
+    rawStreamLeakCount++;
+    rawStreamFindings.push({ type: 'stream-text-operator', detail: `stream#${idx + 1}` });
+    if (includeSamples && rawStreamSnippets.length < 10) {
+      rawStreamSnippets.push(`stream#${idx + 1}: text-drawing operator detected`);
     }
   };
 
@@ -1991,7 +2558,8 @@ async function scanRawAndDecompressedStreams(
   for (let idx = 0; idx < limit; idx++) {
     const block = blocks[idx];
 
-    // Unfiltered plain stream with unambiguously resolved dict & boundaries: raw bytes scanned above.
+    // Unfiltered plain stream with unambiguously resolved dict & boundaries: raw bytes scanned above,
+    // plus structural /ObjStm scan and orphan text-drawing operator scan.
     if (
       block.dictFound &&
       !block.unresolvableFilter &&
@@ -1999,9 +2567,9 @@ async function scanRawAndDecompressedStreams(
       block.filters.length === 0
     ) {
       if (block.isObjStm) {
-        const stmMarkers = scanStructuralMarkersInSlice(block.slice);
-        objStmAttachmentMarkers.push(...stmMarkers.attachmentMarkers);
-        objStmAnnotMarkers.push(...stmMarkers.annotMarkers);
+        mergeStructuralMarkers(objStmMarkers, scanStructuralMarkersInSlice(block.slice));
+      } else if (hasPdfTextDrawingOperators(block.slice, block.isImageStream)) {
+        recordStreamTextOpLeak(idx);
       }
       continue;
     }
@@ -2024,6 +2592,14 @@ async function scanRawAndDecompressedStreams(
     }
 
     const mustFailClosed = !block.dictFound || block.unresolvableBoundary;
+
+    if (
+      block.filters.length === 0 &&
+      !block.isObjStm &&
+      hasPdfTextDrawingOperators(block.slice, block.isImageStream)
+    ) {
+      recordStreamTextOpLeak(idx);
+    }
 
     const remaining = Math.min(maxStreamBytes, maxTotalBytes - totalDecompressed);
     if (remaining <= 0) {
@@ -2094,9 +2670,9 @@ async function scanRawAndDecompressedStreams(
     totalDecompressed += decoded.byteLength;
 
     if (block.isObjStm) {
-      const stmMarkers = scanStructuralMarkersInSlice(decoded);
-      objStmAttachmentMarkers.push(...stmMarkers.attachmentMarkers);
-      objStmAnnotMarkers.push(...stmMarkers.annotMarkers);
+      mergeStructuralMarkers(objStmMarkers, scanStructuralMarkersInSlice(decoded));
+    } else if (hasPdfTextDrawingOperators(decoded, block.isImageStream)) {
+      recordStreamTextOpLeak(idx);
     }
 
     const text = decoder.decode(decoded);
@@ -2135,8 +2711,7 @@ async function scanRawAndDecompressedStreams(
     rawStreamFindings,
     rawStreamSnippets,
     streamSpans,
-    objStmAttachmentMarkers,
-    objStmAnnotMarkers,
+    objStmMarkers,
   };
 }
 
@@ -2180,26 +2755,64 @@ export async function verifyRedactedPdfBytes(
   };
   for (const s of streamAudit.rawStreamSnippets) pushSample(s);
 
-  const allStructuralAttachments = [
-    ...structureAudit.structuralAttachmentMarkers,
-    ...streamAudit.objStmAttachmentMarkers,
-  ];
+  const allMarkers = createStructuralMarkers();
+  mergeStructuralMarkers(allMarkers, structureAudit.markers);
+  mergeStructuralMarkers(allMarkers, streamAudit.objStmMarkers);
+
   let structuralAttachmentCount = 0;
-  for (const marker of allStructuralAttachments) {
+  for (const marker of allMarkers.attachmentMarkers) {
     structuralAttachmentCount++;
     findings.push({ type: 'structural-attachment', detail: marker });
     pushSample(`structural-attachment: ${marker}`);
   }
 
-  const allStructuralAnnots = [
-    ...structureAudit.structuralAnnotMarkers,
-    ...streamAudit.objStmAnnotMarkers,
-  ];
   let structuralAnnotCount = 0;
-  for (const marker of allStructuralAnnots) {
+  for (const marker of allMarkers.annotMarkers) {
     structuralAnnotCount++;
     findings.push({ type: 'structural-annots', detail: marker });
     pushSample(`structural-annots: ${marker}`);
+  }
+
+  let structuralThumbnailCount = 0;
+  for (const marker of allMarkers.thumbnailMarkers) {
+    structuralThumbnailCount++;
+    findings.push({ type: 'structural-thumbnail', detail: marker });
+    pushSample(`structural-thumbnail: ${marker}`);
+  }
+
+  let structuralActionCount = 0;
+  for (const marker of allMarkers.actionMarkers) {
+    structuralActionCount++;
+    findings.push({ type: 'structural-action', detail: marker });
+    pushSample(`structural-action: ${marker}`);
+  }
+
+  let structuralMetadataCount = 0;
+  for (const marker of allMarkers.metadataMarkers) {
+    structuralMetadataCount++;
+    findings.push({ type: 'structural-metadata', detail: marker });
+    pushSample(`structural-metadata: ${marker}`);
+  }
+
+  let structuralStructTextCount = 0;
+  for (const marker of allMarkers.structTextMarkers) {
+    structuralStructTextCount++;
+    findings.push({ type: 'struct-elem-text', detail: marker });
+    pushSample(`struct-elem-text: ${marker}`);
+  }
+
+  let structuralOutlineCount = 0;
+  if (allMarkers.sawOutlinesKey && allMarkers.sawOutlineFirst) {
+    structuralOutlineCount = 1;
+    findings.push({ type: 'structural-outline', detail: '/Outlines' });
+    pushSample('structural-outline: /Outlines');
+  }
+
+  const hasEncryptMarker = allMarkers.hasEncryptMarker;
+  if (hasEncryptMarker) {
+    failedChecks.push('encrypted-pdf');
+    findings.push({ type: 'encrypted-pdf', detail: '/Encrypt' });
+    pushSample('encrypted-pdf: /Encrypt dictionary present');
   }
 
   if (incrementalEofCount > 1) {
@@ -2209,6 +2822,18 @@ export async function verifyRedactedPdfBytes(
     findings.push({ type: 'xref-chain-invalid' });
   }
 
+  const prePdfjsAnnotTotal = structuralAnnotCount + structuralActionCount;
+  const prePdfjsMetadataTotal = structuralThumbnailCount + structuralMetadataCount;
+  const hasPrePdfjsLeaks =
+    rawStreamLeakCount > 0 ||
+    hasXmpMetadataStream ||
+    structuralAttachmentCount > 0 ||
+    prePdfjsAnnotTotal > 0 ||
+    prePdfjsMetadataTotal > 0 ||
+    structuralStructTextCount > 0 ||
+    structuralOutlineCount > 0 ||
+    incrementalEofCount > 1;
+
   // Enforce decompression / stream resource cap BEFORE invoking PDF.js so an adversarial
   // decompression bomb or uninspectable stream never reaches unbounded PDF.js extraction.
   if (budgetExceeded) {
@@ -2216,10 +2841,10 @@ export async function verifyRedactedPdfBytes(
     return {
       ok: false,
       pageCount: 0,
-      extractedTextItemCount: -1,
-      annotationLeakCount: structuralAnnotCount > 0 ? structuralAnnotCount : -1,
-      metadataLeakCount: -1,
-      outlineLeakCount: -1,
+      extractedTextItemCount: structuralStructTextCount > 0 ? structuralStructTextCount : -1,
+      annotationLeakCount: prePdfjsAnnotTotal > 0 ? prePdfjsAnnotTotal : -1,
+      metadataLeakCount: prePdfjsMetadataTotal > 0 ? prePdfjsMetadataTotal : -1,
+      outlineLeakCount: structuralOutlineCount > 0 ? structuralOutlineCount : -1,
       attachmentLeakCount: structuralAttachmentCount,
       rawStreamLeakCount,
       decompressedStreamsScanned,
@@ -2234,20 +2859,14 @@ export async function verifyRedactedPdfBytes(
     };
   }
 
-  if (skippedStreams > 0) {
-    const hasPrePdfjsLeaks =
-      rawStreamLeakCount > 0 ||
-      hasXmpMetadataStream ||
-      structuralAttachmentCount > 0 ||
-      structuralAnnotCount > 0 ||
-      incrementalEofCount > 1;
+  if (skippedStreams > 0 || hasEncryptMarker) {
     return {
       ok: false,
       pageCount: 0,
-      extractedTextItemCount: -1,
-      annotationLeakCount: structuralAnnotCount > 0 ? structuralAnnotCount : -1,
-      metadataLeakCount: -1,
-      outlineLeakCount: -1,
+      extractedTextItemCount: structuralStructTextCount > 0 ? structuralStructTextCount : -1,
+      annotationLeakCount: prePdfjsAnnotTotal > 0 ? prePdfjsAnnotTotal : -1,
+      metadataLeakCount: prePdfjsMetadataTotal > 0 ? prePdfjsMetadataTotal : -1,
+      outlineLeakCount: structuralOutlineCount > 0 ? structuralOutlineCount : -1,
       attachmentLeakCount: structuralAttachmentCount,
       rawStreamLeakCount,
       decompressedStreamsScanned,
@@ -2258,7 +2877,11 @@ export async function verifyRedactedPdfBytes(
       sampleLeakedSnippets,
       incrementalEofCount,
       hasXmpMetadataStream,
-      verdict: hasPrePdfjsLeaks ? 'leaks-detected' : 'unverified-skipped-streams',
+      verdict: hasPrePdfjsLeaks
+        ? 'leaks-detected'
+        : hasEncryptMarker
+          ? 'inconclusive'
+          : 'unverified-skipped-streams',
     };
   }
 
@@ -2314,11 +2937,28 @@ export async function verifyRedactedPdfBytes(
           );
           if (structRes.ok) {
             let pageStructItems = 0;
-            collectStructTreeText(structRes.value, p, new Set(), (snippet) => {
-              extractedTextItemCount++;
-              pageStructItems++;
-              pushSample(snippet);
-            });
+            let structDepthExceeded = false;
+            collectStructTreeText(
+              structRes.value,
+              p,
+              new Set(),
+              (snippet) => {
+                extractedTextItemCount++;
+                pageStructItems++;
+                pushSample(snippet);
+              },
+              () => {
+                structDepthExceeded = true;
+              }
+            );
+            if (structDepthExceeded) {
+              failedChecks.push(`p${p}.structTree.maxDepth`);
+              findings.push({
+                type: 'struct-tree-depth-exceeded',
+                page: p,
+                detail: `maxDepth:${MAX_TREE_RECURSION_DEPTH}`,
+              });
+            }
             if (pageStructItems > 0) {
               findings.push({ type: 'struct-tree-text', page: p, detail: `count:${pageStructItems}` });
             }
@@ -2537,13 +3177,24 @@ export async function verifyRedactedPdfBytes(
 
       const outlineRes = await runPdfCheck('outline', () => doc.getOutline(), failedChecks);
       if (outlineRes.ok) {
-        const outlineTitles: string[] = [];
-        collectOutlineTitles(outlineRes.value, outlineTitles);
-        outlineLeakCount = outlineTitles.length;
+        const outlineResult: OutlineCollectionResult = {
+          count: 0,
+          samples: [],
+          depthExceeded: false,
+        };
+        collectOutlineTitles(outlineRes.value, outlineResult);
+        outlineLeakCount = outlineResult.count;
         if (outlineLeakCount > 0) {
           findings.push({ type: 'outline', detail: `count:${outlineLeakCount}` });
         }
-        for (const title of outlineTitles) pushSample(`outline: ${title}`);
+        if (outlineResult.depthExceeded) {
+          failedChecks.push('outline.maxDepth');
+          findings.push({
+            type: 'outline-depth-exceeded',
+            detail: `maxDepth:${MAX_TREE_RECURSION_DEPTH}`,
+          });
+        }
+        for (const title of outlineResult.samples) pushSample(`outline: ${title}`);
       }
 
       const attachRes = await runPdfCheck('attachments', () => doc.getAttachments(), failedChecks);
@@ -2555,8 +3206,11 @@ export async function verifyRedactedPdfBytes(
         }
       }
 
-      if (structuralAnnotCount > annotationLeakCount) {
-        annotationLeakCount = structuralAnnotCount;
+      extractedTextItemCount += structuralStructTextCount;
+      annotationLeakCount = Math.max(annotationLeakCount, structuralAnnotCount) + structuralActionCount;
+      metadataLeakCount += prePdfjsMetadataTotal;
+      if (structuralOutlineCount > outlineLeakCount) {
+        outlineLeakCount = structuralOutlineCount;
       }
 
       const pageCount = doc.numPages;
@@ -2613,10 +3267,10 @@ export async function verifyRedactedPdfBytes(
     return {
       ok: false,
       pageCount: 0,
-      extractedTextItemCount: -1,
-      annotationLeakCount: structuralAnnotCount > 0 ? structuralAnnotCount : -1,
-      metadataLeakCount: -1,
-      outlineLeakCount: -1,
+      extractedTextItemCount: structuralStructTextCount > 0 ? structuralStructTextCount : -1,
+      annotationLeakCount: prePdfjsAnnotTotal > 0 ? prePdfjsAnnotTotal : -1,
+      metadataLeakCount: prePdfjsMetadataTotal > 0 ? prePdfjsMetadataTotal : -1,
+      outlineLeakCount: structuralOutlineCount > 0 ? structuralOutlineCount : -1,
       attachmentLeakCount: structuralAttachmentCount,
       rawStreamLeakCount,
       decompressedStreamsScanned,

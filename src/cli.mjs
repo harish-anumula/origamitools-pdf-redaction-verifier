@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
+export const DEFAULT_MAX_FILE_BYTES = 100 * 1024 * 1024;
 
 export function formatHelp() {
   return `@origamitools/pdf-redaction-verifier — Independent PDF redaction leak auditor
@@ -17,8 +18,10 @@ Usage:
 
 Options:
   --forbid <string>    Secret string to search across raw PDF bytes and every
-                       decompressed PDF stream (UTF-8, Latin-1, UTF-16BE raw & hex;
-                       repeatable)
+                       decompressed PDF stream (UTF-8, Latin-1, UTF-16BE raw & hex,
+                       and escaped PDF literal strings; repeatable)
+  --max-bytes <n>      Maximum input PDF file size in bytes before rejecting
+                       (default: ${DEFAULT_MAX_FILE_BYTES} / 100 MiB)
   --show-samples       Opt in to printing sample leaked text/metadata snippets
                        (disabled by default to avoid dumping secrets into CI logs)
   --json               Print machine-readable JSON verification report
@@ -38,6 +41,7 @@ export function parseCliArgs(argv) {
   const opts = {
     filePath: null,
     forbiddenStrings: [],
+    maxBytes: DEFAULT_MAX_FILE_BYTES,
     showSamples: false,
     json: false,
     help: false,
@@ -57,6 +61,16 @@ export function parseCliArgs(argv) {
         throw new Error('--forbid requires a non-empty string');
       }
       opts.forbiddenStrings.push(val);
+    } else if (arg === '--max-bytes') {
+      const val = argv[++i];
+      if (!val || !/^\d+$/.test(val)) {
+        throw new Error('--max-bytes requires a positive integer');
+      }
+      const parsed = Number(val);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        throw new Error('--max-bytes requires a positive integer');
+      }
+      opts.maxBytes = parsed;
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     } else if (!opts.filePath) {
@@ -102,6 +116,16 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   if (!fs.existsSync(opts.filePath)) {
     throw new Error(`File not found: ${opts.filePath}`);
+  }
+
+  const stat = fs.statSync(opts.filePath);
+  if (!stat.isFile()) {
+    throw new Error(`Not a regular file: ${opts.filePath}`);
+  }
+  if (stat.size > opts.maxBytes) {
+    throw new Error(
+      `File size (${stat.size} bytes) exceeds --max-bytes limit (${opts.maxBytes} bytes)`
+    );
   }
 
   const { verifyRedactedPdfBytes } = await import('../dist/index.js');
