@@ -1,0 +1,57 @@
+{
+  "name": "@origamitools/pdf-redaction-verifier",
+  "version": "0.2.0",
+  "license": "MIT",
+  "author": "Harish Anumula",
+  "description": "Independent open-source verifier that reopens a redacted PDF and proves 0 extractable text glyphs, annotations, metadata/XMP, incremental revisions, or leaked stream strings remain.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./cli": "./src/cli.mjs"
+  },
+  "bin": {
+    "pdf-redaction-verifier": "./src/cli.mjs",
+    "origamitools-pdf-redaction-verifier": "./src/cli.mjs"
+  },
+  "files": [
+    "dist/",
+    "src/cli.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "pdfjs-dist": "^4.10.38"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "keywords": [
+    "pdf",
+    "redaction",
+    "security",
+    "privacy",
+    "pdfjs",
+    "xmp",
+    "verification",
+    "origamitools"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harish-anumula/origamitools-pdf-redaction-verifier.git"
+  }
+}
