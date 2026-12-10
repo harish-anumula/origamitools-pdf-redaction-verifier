@@ -1,5 +1,7 @@
 # `@origamitools/pdf-redaction-verifier`
 
+**Try it live in your browser (zero upload, includes a sample leaked PDF):** [https://origamitools.com/pdf-true-redact-xray/](https://origamitools.com/pdf-true-redact-xray/)
+
 Standalone, zero-upload MIT-licensed trust verifier extracted from [OrigamiTools.com](https://origamitools.com).
 
 ## Why this package exists
